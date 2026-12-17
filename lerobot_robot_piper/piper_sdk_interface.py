@@ -64,16 +64,42 @@ class PiperSDKInterface:
 
         # Get the min and max positions for each joint and gripper
         try:
-            angel_status = self.piper.GetAllMotorAngleLimitMaxSpd()
-            # SDK motor list appears 1-indexed -> extract 1..6
-            # Angle limits are in deci-degrees (0.1 deg). Convert to degrees for consistency.
-            self.min_pos = [pos.min_angle_limit / 10.0 for pos in angel_status.all_motor_angle_limit_max_spd.motor[1:7]] + [0.0]
-            self.max_pos = [pos.max_angle_limit / 10.0 for pos in angel_status.all_motor_angle_limit_max_spd.motor[1:7]] + [10.0]
+            joint_min, joint_max = self._read_motor_angle_limits()
+            self.min_pos = joint_min + [0.0]
+            self.max_pos = joint_max + [100.0]
         except Exception as e:
             log.warning("Could not read joint limits: %s", e)
             # sensible defaults to avoid crashes; keep lists length >=7
             self.min_pos = [-180.0] * 6 + [0.0]
-            self.max_pos = [180.0] * 6 + [10.0]
+            self.max_pos = [180.0] * 6 + [100.0]
+
+    def _read_motor_angle_limits(self, per_motor_timeout: float = 0.5) -> tuple[list[float], list[float]]:
+        """Query motor 1..6 angle limits one motor at a time via 0x472/0x473.
+
+        Avoids the shared rx_msg aliasing bug in piper_sdk's GetAllMotorAngleLimitMaxSpd()
+        and the startup race when reading limits right after ConnectPort().
+        """
+        min_deg: list[float] = []
+        max_deg: list[float] = []
+        for motor_num in range(1, 7):
+            self.piper.SearchMotorMaxAngleSpdAccLimit(motor_num, 0x01)
+            deadline = time.monotonic() + per_motor_timeout
+            got = None
+            while time.monotonic() < deadline:
+                cur = self.piper.GetCurrentMotorAngleLimitMaxVel().current_motor_angle_limit_max_vel
+                if cur.motor_num == motor_num:
+                    got = cur
+                    break
+                time.sleep(0.01)
+            if got is None or (got.min_angle_limit == 0 and got.max_angle_limit == 0):
+                log.warning("Timed out reading angle limits for motor %d; using [-180, 180] deg", motor_num)
+                min_deg.append(-180.0)
+                max_deg.append(180.0)
+            else:
+                # Angle limits are in deci-degrees (0.1 deg). Convert to degrees.
+                min_deg.append(got.min_angle_limit / 10.0)
+                max_deg.append(got.max_angle_limit / 10.0)
+        return min_deg, max_deg
 
     def set_joint_positions(self, positions):
         """
@@ -105,7 +131,7 @@ class PiperSDKInterface:
             g = 0.0
         g = max(0.0, min(100.0, g))
         g_mm = self.min_pos[6] + (self.max_pos[6] - self.min_pos[6]) * (g / 100.0)
-        g_int = int(round(g_mm * 10000.0))
+        g_int = int(round(g_mm * 1000.0))  # SDK expects 0.001 mm (micrometers)
 
         # send to SDK
         try:
@@ -128,9 +154,9 @@ class PiperSDKInterface:
             "joint_5.pos": js.joint_5 / 1000.0,
             "joint_6.pos": js.joint_6 / 1000.0,
         }
-        # Convert gripper back from SDK unit to mm (SDK used *10000 when sending)
+        # Convert gripper back from SDK unit (0.001 mm) to mm
         try:
-            out["gripper.pos"] = g.gripper_state.grippers_angle / 10000.0
+            out["gripper.pos"] = g.gripper_state.grippers_angle / 1000.0
         except Exception:
             pass
         return out
@@ -141,7 +167,7 @@ class PiperSDKInterface:
         try:
             self.piper.JointCtrl(*j_ints)
             if gripper_mm is not None:
-                self.piper.GripperCtrl(int(round(gripper_mm * 10000.0)), 1000, 0x01, 0)
+                self.piper.GripperCtrl(int(round(gripper_mm * 1000.0)), 1000, 0x01, 0)
         except Exception as e:
             log.exception("set_joint_positions_deg failed: %s", e)
             raise
